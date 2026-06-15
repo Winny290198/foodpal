@@ -1,0 +1,301 @@
+// ── FoodPal Frontend ────────────────────────────────────────────
+
+const $ = (sel) => document.querySelector(sel);
+const $$ = (sel) => document.querySelectorAll(sel);
+
+let selectedFile = null;
+let timerInterval = null;
+let currentItems = [];
+let sessionTotalKcal = 0;
+let sessionMeals = 0;
+let sessionItems = 0;
+
+// ── Tab Navigation ──────────────────────────────────────────────
+$$(".nav-link").forEach((link) => {
+    link.addEventListener("click", (e) => {
+        e.preventDefault();
+        const tab = link.dataset.tab;
+        $$(".nav-link").forEach((l) => l.classList.remove("active"));
+        link.classList.add("active");
+        $$(".section").forEach((s) => s.classList.remove("active-section"));
+        if (tab === "upload") {
+            $("#upload-section").classList.add("active-section");
+        } else {
+            $("#history-section").classList.add("active-section");
+            loadHistory();
+        }
+    });
+});
+
+// ── File Upload ─────────────────────────────────────────────────
+const dropZone = $("#drop-zone");
+const fileInput = $("#file-input");
+const previewContainer = $("#preview-container");
+const previewImage = $("#preview-image");
+const uploadPrompt = $("#upload-prompt");
+const analyzeBtn = $("#analyze-btn");
+
+dropZone.addEventListener("click", () => fileInput.click());
+dropZone.addEventListener("dragover", (e) => { e.preventDefault(); dropZone.classList.add("dragover"); });
+dropZone.addEventListener("dragleave", () => dropZone.classList.remove("dragover"));
+dropZone.addEventListener("drop", (e) => {
+    e.preventDefault();
+    dropZone.classList.remove("dragover");
+    if (e.dataTransfer.files.length > 0) setFile(e.dataTransfer.files[0]);
+});
+fileInput.addEventListener("change", () => { if (fileInput.files.length > 0) setFile(fileInput.files[0]); });
+$("#remove-image").addEventListener("click", (e) => { e.stopPropagation(); clearFile(); });
+
+function setFile(file) {
+    if (!file.type.startsWith("image/")) { showError("Please select an image file."); return; }
+    if (file.size > 16 * 1024 * 1024) { showError("File too large. Maximum 16 MB."); return; }
+    selectedFile = file;
+    const reader = new FileReader();
+    reader.onload = (e) => {
+        previewImage.src = e.target.result;
+        uploadPrompt.style.display = "none";
+        previewContainer.style.display = "";
+        analyzeBtn.disabled = false;
+    };
+    reader.readAsDataURL(file);
+}
+
+function clearFile() {
+    selectedFile = null;
+    fileInput.value = "";
+    previewImage.src = "";
+    uploadPrompt.style.display = "";
+    previewContainer.style.display = "none";
+    analyzeBtn.disabled = true;
+}
+
+// ── Analysis ────────────────────────────────────────────────────
+analyzeBtn.addEventListener("click", analyze);
+
+async function analyze() {
+    if (!selectedFile) return;
+    const mode = document.querySelector('input[name="mode"]:checked').value;
+    analyzeBtn.disabled = true;
+    $(".btn-text").style.display = "none";
+    $(".btn-loading").style.display = "";
+    hideError();
+    $("#results-section").style.display = "none";
+
+    const loadingSpan = $(".btn-loading");
+    const t0 = performance.now();
+    if (timerInterval) clearInterval(timerInterval);
+    timerInterval = setInterval(() => {
+        const elapsed = ((performance.now() - t0) / 1000).toFixed(1);
+        loadingSpan.innerHTML = `<span class="spinner"></span> Analyzing... ${elapsed}s`;
+    }, 100);
+
+    const formData = new FormData();
+    formData.append("image", selectedFile);
+    formData.append("mode", mode);
+
+    try {
+        const resp = await fetch("/analyze", { method: "POST", body: formData });
+        const data = await resp.json();
+        if (!resp.ok) { showError(data.error || "Analysis failed."); return; }
+        currentItems = data.items || [];
+        renderResults(data);
+        updateDailySummary(data);
+    } catch (err) {
+        showError("Network error. Is the server running?");
+    } finally {
+        if (timerInterval) { clearInterval(timerInterval); timerInterval = null; }
+        analyzeBtn.disabled = false;
+        $(".btn-text").style.display = "";
+        $(".btn-loading").style.display = "none";
+    }
+}
+
+// ── Render Results ──────────────────────────────────────────────
+function renderResults(data) {
+    const section = $("#results-section");
+    section.style.display = "";
+
+    const imageRow = $("#results-image-row");
+    const resultsImage = $("#results-image");
+    if (data.image_url) { resultsImage.src = data.image_url; imageRow.style.display = ""; }
+    else { imageRow.style.display = "none"; }
+
+    renderItemsTable(data.items, data.total_kcal, data.latency_seconds);
+    section.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+function renderItemsTable(items, totalKcal, latency) {
+    const container = $("#results-table-container");
+
+    let rows = "";
+    items.forEach((item, i) => {
+        const sourceBadge = item.source
+            ? `<span class="source-badge source-${item.source === 'USDA' ? 'usda' : 'off'}">${esc(item.source)}</span>`
+            : `<span class="source-badge source-none">No data</span>`;
+
+        const kcalDisplay = item.kcal != null ? item.kcal : "--";
+        const kcalPer100 = item.kcal_per_100g != null ? item.kcal_per_100g : "--";
+
+        rows += `
+            <tr class="item-row" data-index="${i}">
+                <td class="col-name">
+                    <div class="food-name">${esc(item.name)}</div>
+                    <div class="food-db-name">${item.db_name ? esc(item.db_name) : ''}</div>
+                </td>
+                <td class="col-kcal100">${kcalPer100}</td>
+                <td class="col-source">${sourceBadge}</td>
+                <td class="col-weight">
+                    <input type="number" class="weight-input" value="${item.grams || 100}"
+                           min="1" max="9999" data-index="${i}">
+                    <span class="weight-unit">g</span>
+                </td>
+                <td class="col-kcal"><strong>${kcalDisplay}</strong></td>
+            </tr>`;
+    });
+
+    container.innerHTML = `
+        <div class="results-card">
+            <div class="results-card-header">
+                <h3>Detected Ingredients</h3>
+                ${latency != null ? `<span class="latency-tag">${latency}s</span>` : ''}
+            </div>
+            <table class="items-table">
+                <thead>
+                    <tr>
+                        <th>Food Item</th>
+                        <th>kcal/100g</th>
+                        <th>Source</th>
+                        <th>Weight</th>
+                        <th>Calories</th>
+                    </tr>
+                </thead>
+                <tbody>${rows}</tbody>
+            </table>
+            <div class="results-footer">
+                <button class="btn btn-primary btn-sm" id="recalc-btn" onclick="recalculate()">Update Calories</button>
+                <div class="total-display">
+                    <span class="total-label">Total</span>
+                    <span class="total-value" id="total-kcal-display">${totalKcal || 0} kcal</span>
+                </div>
+            </div>
+        </div>
+    `;
+}
+
+async function recalculate() {
+    const inputs = $$(".weight-input");
+    inputs.forEach((input) => {
+        const idx = parseInt(input.dataset.index);
+        if (currentItems[idx]) {
+            currentItems[idx].grams = parseInt(input.value) || 0;
+        }
+    });
+
+    try {
+        const resp = await fetch("/recalculate", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ items: currentItems }),
+        });
+        const data = await resp.json();
+        currentItems = data.items;
+        renderItemsTable(data.items, data.total_kcal, null);
+        updateDailySummaryFromItems(data.total_kcal, data.items.length);
+    } catch (err) {
+        showError("Failed to recalculate.");
+    }
+}
+
+// ── Daily Summary Ring ──────────────────────────────────────────
+function updateDailySummary(data) {
+    const totalKcal = data.total_kcal || 0;
+    const itemCount = (data.items || []).length;
+    sessionTotalKcal += totalKcal;
+    sessionMeals += 1;
+    sessionItems += itemCount;
+    renderSummaryRing();
+}
+
+function updateDailySummaryFromItems(totalKcal, itemCount) {
+    sessionTotalKcal = totalKcal;
+    renderSummaryRing();
+}
+
+function renderSummaryRing() {
+    const summary = $("#daily-summary");
+    summary.style.display = "";
+
+    const target = 2000;
+    const pct = Math.min(sessionTotalKcal / target, 1);
+    const circumference = 2 * Math.PI * 68;
+    const offset = circumference * (1 - pct);
+    const ringFill = $("#calorie-ring-fill");
+    ringFill.style.strokeDasharray = circumference;
+    ringFill.style.strokeDashoffset = offset;
+    if (sessionTotalKcal > target) ringFill.classList.add("over");
+    else ringFill.classList.remove("over");
+
+    $("#total-kcal").textContent = sessionTotalKcal.toLocaleString();
+    $("#meals-count").textContent = sessionMeals;
+    $("#items-count").textContent = sessionItems;
+
+    const proteinG = Math.round(sessionTotalKcal * 0.25 / 4);
+    const carbsG = Math.round(sessionTotalKcal * 0.50 / 4);
+    const fatG = Math.round(sessionTotalKcal * 0.25 / 9);
+
+    $("#macro-protein").textContent = proteinG + "g";
+    $("#macro-carbs").textContent = carbsG + "g";
+    $("#macro-fat").textContent = fatG + "g";
+    $("#protein-bar").style.width = Math.min(proteinG / 150 * 100, 100) + "%";
+    $("#carbs-bar").style.width = Math.min(carbsG / 250 * 100, 100) + "%";
+    $("#fat-bar").style.width = Math.min(fatG / 65 * 100, 100) + "%";
+}
+
+// ── History ─────────────────────────────────────────────────────
+async function loadHistory() {
+    try {
+        const resp = await fetch("/history");
+        const entries = await resp.json();
+        const grid = $("#history-grid");
+
+        if (entries.length === 0) {
+            grid.innerHTML = '<p class="history-empty">No meals logged yet. Upload a food photo to get started!</p>';
+            return;
+        }
+
+        grid.innerHTML = "";
+        entries.forEach((entry) => {
+            const card = document.createElement("div");
+            card.className = "history-card";
+
+            const dateStr = entry.analyzed_at ? new Date(entry.analyzed_at).toLocaleString() : "";
+            const items = entry.items || [];
+            const totalKcal = items.reduce((sum, it) => sum + (it.kcal || 0), 0);
+            const itemNames = items.map(it => esc(it.name)).join(", ");
+
+            card.innerHTML = `
+                ${entry.image_url ? `<img class="history-thumb" src="${entry.image_url}" alt="Food">` : '<div class="history-thumb"></div>'}
+                <div class="history-info">
+                    <div class="history-date">${dateStr}</div>
+                    <div class="history-total">${totalKcal} kcal</div>
+                    <div class="history-items">${itemNames}</div>
+                </div>
+            `;
+            grid.appendChild(card);
+        });
+    } catch (err) {
+        console.error("Failed to load history:", err);
+    }
+}
+
+// ── Error Handling ──────────────────────────────────────────────
+function showError(msg) { $("#error-text").textContent = msg; $("#error-banner").style.display = ""; }
+function hideError() { $("#error-banner").style.display = "none"; }
+$("#error-close").addEventListener("click", hideError);
+
+// ── Utility ─────────────────────────────────────────────────────
+function esc(str) {
+    const div = document.createElement("div");
+    div.textContent = str;
+    return div.innerHTML;
+}

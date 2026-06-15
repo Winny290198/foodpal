@@ -1,0 +1,9 @@
+.api_key
+foodpal.db
+__pycache__/
+static/uploads/*.jpg
+static/uploads/*.png
+static/uploads/*.webp
+results/
+*.pyc
+.env

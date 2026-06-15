@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>FoodPal - Food Calorie Estimator</title>
+    <link rel="stylesheet" href="/static/css/style.css">
+</head>
+<body>
+    <nav class="navbar">
+        <div class="nav-brand">
+            <span class="nav-icon">&#127858;</span>
+            <span class="nav-title">FoodPal</span>
+        </div>
+        <div class="nav-links">
+            <a href="#upload" class="nav-link active" data-tab="upload">Analyze</a>
+            <a href="#history" class="nav-link" data-tab="history">History</a>
+        </div>
+        <div class="api-indicators">
+            <span class="api-dot {{ 'active' if api_status.openrouter else 'inactive' }}" id="openrouter-status" title="OpenRouter">API {{ 'Connected' if api_status.openrouter else 'Not Set' }}</span>
+        </div>
+    </nav>
+
+    <main class="container">
+        <!-- API Key Section -->
+        <section class="key-section" id="key-section">
+            <div class="key-card">
+                <div class="key-header">
+                    <span class="key-icon" id="key-icon">&#128274;</span>
+                    <div>
+                        <h3>OpenRouter API Key</h3>
+                        <p class="key-hint" id="key-hint">{{ 'Key saved -- ready to analyze!' if api_status.openrouter else 'Enter your key to enable real food recognition' }}</p>
+                    </div>
+                </div>
+                <div class="key-input-row">
+                    <input type="password" id="api-key-input" class="key-input {{ 'saved' if api_status.openrouter else '' }}"
+                           placeholder="Paste your OpenRouter API key (sk-or-v1-...)"
+                           value="{{ '********** (saved)' if api_status.openrouter else '' }}" autocomplete="off">
+                    <button class="btn-save-key {{ 'saved' if api_status.openrouter else '' }}" id="save-key-btn">{{ 'Saved!' if api_status.openrouter else 'Save Key' }}</button>
+                </div>
+                <p class="key-note">Key is stored in memory only -- never saved to disk. Get a free key at <a href="https://openrouter.ai/keys" target="_blank">openrouter.ai/keys</a></p>
+            </div>
+        </section>
+
+        <!-- Upload Section -->
+        <section id="upload-section" class="section active-section">
+            <div class="hero">
+                <h1>Analyze Your Food</h1>
+                <p>Upload a food photo and get instant calorie estimates powered by AI</p>
+            </div>
+
+            <div class="upload-area" id="drop-zone">
+                <div class="upload-content" id="upload-prompt">
+                    <div class="upload-icon">&#128247;</div>
+                    <h3>Drop your food image here</h3>
+                    <p>or click to browse</p>
+                    <p class="upload-hint">JPG, PNG, WebP -- max 16 MB</p>
+                    <input type="file" id="file-input" accept="image/*" hidden>
+                </div>
+                <div class="preview-container" id="preview-container" style="display:none;">
+                    <img id="preview-image" src="" alt="Food preview">
+                    <button class="btn-remove" id="remove-image" title="Remove image">&times;</button>
+                </div>
+            </div>
+
+            <div class="controls">
+                <div class="mode-selector">
+                    <label class="mode-option">
+                        <input type="radio" name="mode" value="openrouter" checked>
+                        <span class="mode-card">
+                            <span class="mode-emoji">&#129302;</span>
+                            <span class="mode-title">AI Analyze</span>
+                            <span class="mode-desc">Real food recognition (free)</span>
+                        </span>
+                    </label>
+                    <label class="mode-option">
+                        <input type="radio" name="mode" value="demo">
+                        <span class="mode-card">
+                            <span class="mode-emoji">&#127922;</span>
+                            <span class="mode-title">Demo Mode</span>
+                            <span class="mode-desc">Fake data, no key needed</span>
+                        </span>
+                    </label>
+                </div>
+                <button class="btn-analyze" id="analyze-btn" disabled>
+                    <span class="btn-text">Analyze Food</span>
+                    <span class="btn-loading" style="display:none;">
+                        <span class="spinner"></span> Analyzing...
+                    </span>
+                </button>
+            </div>
+
+            <!-- Results -->
+            <div id="results-section" style="display:none;">
+                <div class="results-header">
+                    <h2>Analysis Results</h2>
+                    <span class="results-mode" id="results-mode"></span>
+                </div>
+
+                <div class="results-image-row" id="results-image-row" style="display:none;">
+                    <img id="results-image" src="" alt="Analyzed food">
+                </div>
+
+                <div class="results-grid" id="results-grid"></div>
+
+                <div class="results-summary" id="results-summary" style="display:none;">
+                    <h3>Calorie Breakdown</h3>
+                    <div class="summary-chart" id="summary-chart"></div>
+                </div>
+            </div>
+
+            <!-- Error -->
+            <div class="error-banner" id="error-banner" style="display:none;">
+                <span class="error-icon">!</span>
+                <span class="error-text" id="error-text"></span>
+                <button class="error-close" id="error-close">&times;</button>
+            </div>
+        </section>
+
+        <!-- History Section -->
+        <section id="history-section" class="section" style="display:none;">
+            <div class="hero">
+                <h1>Analysis History</h1>
+                <p>Your recent food analyses</p>
+            </div>
+            <div class="history-grid" id="history-grid">
+                <p class="history-empty">No analyses yet. Upload a food image to get started.</p>
+            </div>
+        </section>
+    </main>
+
+    <footer class="footer">
+        <p>FoodPal MVP -- Food Recognition & Calorie Estimation</p>
+    </footer>
+
+    <script src="/static/js/app.js"></script>
+</body>
+</html>

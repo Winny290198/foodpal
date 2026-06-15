@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Dashboard - FoodPal</title>
+    <link rel="stylesheet" href="/static/css/style.css">
+</head>
+<body>
+    <nav class="navbar">
+        <div class="nav-brand">
+            <span class="nav-icon">&#127858;</span>
+            <span class="nav-title">FoodPal</span>
+        </div>
+        <div class="nav-links">
+            <a href="#" class="nav-link active" data-tab="upload">Analyze</a>
+            <a href="#" class="nav-link" data-tab="history">History</a>
+        </div>
+        <div class="nav-actions">
+            <span class="user-badge">
+                <span class="user-avatar">{{ username[0]|upper }}</span>
+                {{ username }}
+            </span>
+            <a href="/logout" class="btn btn-ghost btn-sm">Log Out</a>
+        </div>
+    </nav>
+
+    <main class="container">
+        <!-- Upload / Analyze Section -->
+        <section id="upload-section" class="section active-section">
+            <div class="dash-header">
+                <div>
+                    <h1>Analyze Food</h1>
+                    <p>Upload a photo to get instant calorie estimates</p>
+                </div>
+            </div>
+
+            <!-- Daily Summary (updated after each analysis) -->
+            <div class="daily-summary" id="daily-summary" style="display:none;">
+                <div class="calorie-ring">
+                    <svg viewBox="0 0 160 160">
+                        <circle class="ring-bg" cx="80" cy="80" r="68"/>
+                        <circle class="ring-fill" cx="80" cy="80" r="68" id="calorie-ring-fill"
+                            stroke-dasharray="427" stroke-dashoffset="427"/>
+                    </svg>
+                    <div class="ring-center">
+                        <span class="ring-number" id="total-kcal">0</span>
+                        <span class="ring-label">kcal today</span>
+                    </div>
+                </div>
+                <div class="daily-details">
+                    <div class="macro-bars">
+                        <div class="macro-card">
+                            <div class="macro-card-label">Protein</div>
+                            <div class="macro-card-value protein" id="macro-protein">0g</div>
+                            <div class="macro-track"><div class="macro-progress protein" id="protein-bar" style="width:0%"></div></div>
+                        </div>
+                        <div class="macro-card">
+                            <div class="macro-card-label">Carbs</div>
+                            <div class="macro-card-value carbs" id="macro-carbs">0g</div>
+                            <div class="macro-track"><div class="macro-progress carbs" id="carbs-bar" style="width:0%"></div></div>
+                        </div>
+                        <div class="macro-card">
+                            <div class="macro-card-label">Fat</div>
+                            <div class="macro-card-value fat" id="macro-fat">0g</div>
+                            <div class="macro-track"><div class="macro-progress fat" id="fat-bar" style="width:0%"></div></div>
+                        </div>
+                    </div>
+                    <div class="daily-stats">
+                        <div class="daily-stat">
+                            <span class="daily-stat-icon">&#127860;</span>
+                            <span class="daily-stat-text"><strong id="meals-count">0</strong> meals logged</span>
+                        </div>
+                        <div class="daily-stat">
+                            <span class="daily-stat-icon">&#128203;</span>
+                            <span class="daily-stat-text"><strong id="items-count">0</strong> food items</span>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="upload-area" id="drop-zone">
+                <div class="upload-content" id="upload-prompt">
+                    <div class="upload-icon">&#128247;</div>
+                    <h3>Drop your food image here</h3>
+                    <p>or click to browse</p>
+                    <p class="upload-hint">JPG, PNG, WebP -- max 16 MB</p>
+                    <input type="file" id="file-input" accept="image/*" hidden>
+                </div>
+                <div class="preview-container" id="preview-container" style="display:none;">
+                    <img id="preview-image" src="" alt="Food preview">
+                    <button class="btn-remove" id="remove-image" title="Remove image">&times;</button>
+                </div>
+            </div>
+
+            <div class="controls">
+                <div class="mode-selector">
+                    <label class="mode-option">
+                        <input type="radio" name="mode" value="ai" checked>
+                        <span class="mode-card">
+                            <span class="mode-emoji">&#129302;</span>
+                            <span class="mode-title">AI Analyze</span>
+                            <span class="mode-desc">Real food recognition</span>
+                        </span>
+                    </label>
+                    <label class="mode-option">
+                        <input type="radio" name="mode" value="demo">
+                        <span class="mode-card">
+                            <span class="mode-emoji">&#127922;</span>
+                            <span class="mode-title">Demo Mode</span>
+                            <span class="mode-desc">Sample data preview</span>
+                        </span>
+                    </label>
+                </div>
+                <button class="btn btn-green btn-lg btn-analyze" id="analyze-btn" disabled>
+                    <span class="btn-text">&#9889; Analyze Food</span>
+                    <span class="btn-loading" style="display:none;">
+                        <span class="spinner"></span> Analyzing...
+                    </span>
+                </button>
+            </div>
+
+            <!-- Results -->
+            <div id="results-section" style="display:none;">
+                <div class="results-image-row" id="results-image-row" style="display:none;">
+                    <img id="results-image" src="" alt="Analyzed food">
+                </div>
+                <div id="results-table-container"></div>
+            </div>
+
+            <!-- Error -->
+            <div class="error-banner" id="error-banner" style="display:none;">
+                <span class="error-icon">!</span>
+                <span class="error-text" id="error-text"></span>
+                <button class="error-close" id="error-close">&times;</button>
+            </div>
+        </section>
+
+        <!-- History Section -->
+        <section id="history-section" class="section">
+            <div class="dash-header">
+                <div>
+                    <h1>Meal History</h1>
+                    <p>Your recent food analyses</p>
+                </div>
+            </div>
+            <div class="history-grid" id="history-grid">
+                <p class="history-empty">No meals logged yet. Upload a food photo to get started!</p>
+            </div>
+        </section>
+    </main>
+
+    <footer class="footer">
+        <p>FoodPal -- AI-Powered Nutrition Tracking</p>
+    </footer>
+
+    <script src="/static/js/app.js"></script>
+</body>
+</html>
