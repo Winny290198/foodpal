@@ -217,8 +217,9 @@ def identify_ingredients(image_path, api_key):
     data_url = image_to_data_url(image_path)
 
     prompt = (
-        "What food items are in this image? "
-        "List each food item name. Respond as a JSON array of strings. Example:\n"
+        "What EDIBLE food items are in this image? "
+        "Only list actual food and drinks. Do NOT include plates, bowls, utensils, chopsticks, napkins, or any non-food objects. "
+        "Respond as a JSON array of strings. Example:\n"
         '["grilled chicken breast", "white rice", "steamed broccoli"]'
     )
 
