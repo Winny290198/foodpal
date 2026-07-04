@@ -19,8 +19,6 @@ from concurrent.futures import ThreadPoolExecutor
 
 import requests
 from flask import Flask, render_template, request, jsonify, redirect, url_for, session, g
-import urllib3
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 16 * 1024 * 1024
@@ -29,7 +27,6 @@ app.secret_key = os.environ.get("SECRET_KEY", "foodpal-dev-secret-key-2024")
 UPLOAD_DIR = Path("static/uploads")
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = Path("foodpal.db")
-KEY_FILE = Path(".api_key")
 ALLOWED_EXT = {"jpg", "jpeg", "png", "webp", "gif", "bmp"}
 
 
@@ -98,19 +95,8 @@ def login_required(f):
 
 # ── API Key (server-side) ───────────────────────────────────────
 
-def load_saved_key():
-    if KEY_FILE.exists():
-        key = KEY_FILE.read_text().strip()
-        if key.startswith("sk-"):
-            return key
-    return None
-
-
-stored_api_key = load_saved_key()
-
-
 def get_api_key():
-    return stored_api_key or os.environ.get("OPENAI_API_KEY")
+    return os.environ.get("OPENAI_API_KEY")
 
 
 def allowed_file(filename):
@@ -151,7 +137,7 @@ def call_openai_vision(api_key, messages):
             "Content-Type": "application/json",
         },
         json={"model": OPENAI_VISION_MODEL, "messages": messages, "temperature": 0.1, "max_tokens": 256},
-        timeout=20, verify=False,
+        timeout=20,
     )
     return resp
 
@@ -258,7 +244,8 @@ def identify_ingredients(image_path, api_key):
 
 # ── Step 2: USDA + Open Food Facts → kcal/100g ──────────────────
 
-USDA_API_KEY = "DEMO_KEY"
+# DEMO_KEY is USDA's public, rate-limited fallback, not a secret.
+USDA_API_KEY = os.environ.get("USDA_API_KEY", "DEMO_KEY")
 USDA_SEARCH_URL = "https://api.nal.usda.gov/fdc/v1/foods/search"
 OFF_SEARCH_URL = "https://world.openfoodfacts.org/cgi/search.pl"
 
@@ -269,7 +256,7 @@ def usda_lookup(food_name):
         resp = requests.get(
             USDA_SEARCH_URL,
             params={"query": food_name, "pageSize": 3, "api_key": USDA_API_KEY},
-            verify=False, timeout=3,
+            timeout=3,
         )
         if resp.status_code != 200:
             return None
@@ -302,7 +289,7 @@ def openfoodfacts_lookup(food_name):
                 "page_size": 3,
                 "fields": "product_name,nutriments",
             },
-            timeout=3, verify=False,
+            timeout=3,
         )
         if resp.status_code != 200:
             return None
@@ -322,11 +309,9 @@ def openfoodfacts_lookup(food_name):
 
 
 def lookup_nutrition(food_name):
-    """Try USDA first, fall back to Open Food Facts."""
-    result = usda_lookup(food_name)
-    if result:
-        return result
-    return openfoodfacts_lookup(food_name)
+    """Look up nutrition from USDA only for the MVP."""
+    # Open Food Facts is deferred per PROJECT_SPEC.md §7.
+    return usda_lookup(food_name)
 
 
 def lookup_all_nutrition(ingredient_names):
@@ -614,4 +599,4 @@ if __name__ == "__main__":
     print(f"  Vision AI:  {'Ready (OpenAI ' + OPENAI_VISION_MODEL + ')' if key else 'Not configured'}")
     print(f"  Nutrition:  USDA + Open Food Facts")
     print(f"\n  Open http://localhost:5000\n")
-    app.run(debug=True, host="0.0.0.0", port=5000)
+    app.run(debug=os.environ.get("FLASK_DEBUG") == "1", host="0.0.0.0", port=5000)
