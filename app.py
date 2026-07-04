@@ -12,6 +12,7 @@ import time
 import base64
 import sqlite3
 import hashlib
+import secrets
 from pathlib import Path
 from datetime import datetime, timezone
 from functools import wraps
@@ -19,10 +20,15 @@ from concurrent.futures import ThreadPoolExecutor
 
 import requests
 from flask import Flask, render_template, request, jsonify, redirect, url_for, session, g
+from werkzeug.security import generate_password_hash, check_password_hash
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 16 * 1024 * 1024
-app.secret_key = os.environ.get("SECRET_KEY", "foodpal-dev-secret-key-2024")
+secret_key = os.environ.get("SECRET_KEY")
+if not secret_key:
+    secret_key = secrets.token_hex(32)
+    print("[Security] WARNING: SECRET_KEY is not set; using a random per-process key. Sessions will reset on restart.")
+app.secret_key = secret_key
 
 UPLOAD_DIR = Path("static/uploads")
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
@@ -73,12 +79,23 @@ def init_db():
 
 
 def hash_password(password):
-    salt = uuid.uuid4().hex
-    return salt + ":" + hashlib.sha256((salt + password).encode()).hexdigest()
+    return generate_password_hash(password)
 
 
 def verify_password(stored, provided):
-    salt, hashed = stored.split(":", 1)
+    if check_password_hash(stored, provided):
+        return True, False
+    return verify_legacy_password(stored, provided), True
+
+
+def verify_legacy_password(stored, provided):
+    """Legacy salted SHA-256 verifier for pre-Werkzeug users only."""
+    separator = ":" if ":" in stored else "$" if "$" in stored else None
+    if not separator:
+        return False
+    salt, hashed = stored.split(separator, 1)
+    if not salt or not hashed:
+        return False
     return hashed == hashlib.sha256((salt + provided).encode()).hexdigest()
 
 
@@ -478,8 +495,19 @@ def login():
 
     db = get_db()
     user = db.execute("SELECT * FROM users WHERE username = ? OR email = ?", (username, username)).fetchone()
-    if not user or not verify_password(user["password_hash"], password):
+    if not user:
         return render_template("login.html", error="Invalid username or password.")
+
+    password_ok, used_legacy_hash = verify_password(user["password_hash"], password)
+    if not password_ok:
+        return render_template("login.html", error="Invalid username or password.")
+
+    if used_legacy_hash:
+        db.execute(
+            "UPDATE users SET password_hash = ? WHERE id = ?",
+            (hash_password(password), user["id"]),
+        )
+        db.commit()
 
     session["user_id"] = user["id"]
     session["username"] = user["username"]
