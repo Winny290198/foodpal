@@ -708,6 +708,81 @@ def nutrition_agent(vision, weight, rag, session_id):
     }
 
 
+def advisor_agent(nutrition, session_id):
+    try:
+        items = nutrition.get("data", {}).get("items", [])
+        totals = nutrition.get("data", {}).get("totals", {})
+        total_kcal = totals.get("calories", 0)
+        protein_g = totals.get("protein_g")
+        carbs_g = totals.get("carbs_g")
+        fat_g = totals.get("fat_g")
+        partial = bool(totals.get("partial"))
+
+        item_names = [item.get("name", "item") for item in items]
+        highest_calorie_item = max(
+            (item for item in items if item.get("kcal") is not None),
+            key=lambda item: item.get("kcal", 0),
+            default=None,
+        )
+
+        insights = []
+        suggestions = []
+        cautions = []
+
+        if item_names:
+            insights.append("This meal includes " + ", ".join(item_names[:3]) + ".")
+        if protein_g is not None and protein_g >= 30:
+            insights.append("This meal is protein-forward.")
+        elif protein_g is not None:
+            insights.append("This meal has a modest amount of protein.")
+        if highest_calorie_item:
+            insights.append(f"Most calories come from {highest_calorie_item.get('name', 'one item')}.")
+        if carbs_g is not None and protein_g is not None and fat_g is not None and carbs_g >= protein_g and carbs_g >= fat_g:
+            suggestions.append("If you want a lighter meal, adjust the main carb portion first.")
+        if any((item.get("name") or "").lower() in ("steamed broccoli", "broccoli", "salad") for item in items):
+            suggestions.append("Keep the vegetable portion if this is your main meal.")
+        else:
+            suggestions.append("Add vegetables or fruit if you want more volume and fiber.")
+        if total_kcal and total_kcal < 400:
+            suggestions.append("If this is a full meal, consider whether it is filling enough for you.")
+
+        if partial:
+            cautions.append("Macro totals may be partial because some USDA values were missing.")
+
+        if protein_g is not None and carbs_g is not None and fat_g is not None:
+            summary = "Meal estimate with calories and macros available."
+            if protein_g >= carbs_g and protein_g >= fat_g:
+                summary = "Protein-forward meal with tracked calorie and macro estimates."
+            elif carbs_g >= protein_g and carbs_g >= fat_g:
+                summary = "Carb-forward meal with tracked calorie and macro estimates."
+        else:
+            summary = "Meal estimate with some nutrition details unavailable."
+
+        return {
+            "agent": "advisor",
+            "session_id": session_id,
+            "status": "ok",
+            "confidence": 0.6,
+            "data": {
+                "summary": summary,
+                "insights": insights[:3],
+                "suggestions": suggestions[:3],
+                "cautions": cautions,
+                "disclaimer": "Informational only, not medical advice.",
+            },
+            "error": None,
+        }
+    except Exception:
+        return {
+            "agent": "advisor",
+            "session_id": session_id,
+            "status": "error",
+            "confidence": 0.0,
+            "data": {},
+            "error": "advisor_unavailable",
+        }
+
+
 def build_demo_items_from_vision(vision):
     demo_nutrition = {
         "grilled chicken breast": {"db_name": "Chicken breast, grilled", "grams": 170, "kcal_per_100g": 165.0, "kcal": 281, "protein_per_100g": 31.0, "carbs_per_100g": 0.0, "fat_per_100g": 3.6},
@@ -777,13 +852,15 @@ def run_foodpal_orchestrator(image_path, mode, api_key=None, session_id=None):
     items = nutrition["data"]["items"]
     totals = nutrition["data"]["totals"]
     total_kcal = nutrition["data"]["total_kcal"]
-    agents.extend([vision, weight, rag, nutrition])
+    advisor = advisor_agent(nutrition, session_id)
+    agents.extend([vision, weight, rag, nutrition, advisor])
     result = apply_agent_envelope({
         "analyzed_at": datetime.now(timezone.utc).isoformat(),
         "mode": mode,
         "items": items,
         "total_kcal": total_kcal,
         "totals": totals,
+        "advisor": advisor.get("data", {}),
         "latency_seconds": round(time.time() - t0, 2),
         "session_id": session_id,
         "agents": agents,
