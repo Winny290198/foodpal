@@ -9,6 +9,10 @@ let currentItems = [];
 let sessionTotalKcal = 0;
 let sessionMeals = 0;
 let sessionItems = 0;
+let sessionProteinG = null;
+let sessionCarbsG = null;
+let sessionFatG = null;
+let sessionMacroPartial = true;
 
 // ── Tab Navigation ──────────────────────────────────────────────
 $$(".nav-link").forEach((link) => {
@@ -200,7 +204,7 @@ async function recalculate() {
         const data = await resp.json();
         currentItems = data.items;
         renderItemsTable(data.items, data.total_kcal, null);
-        updateDailySummaryFromItems(data.total_kcal, data.items.length);
+        updateDailySummaryFromItems(data.total_kcal, data.items.length, data.totals);
     } catch (err) {
         showError("Failed to recalculate.");
     }
@@ -213,12 +217,37 @@ function updateDailySummary(data) {
     sessionTotalKcal += totalKcal;
     sessionMeals += 1;
     sessionItems += itemCount;
+    mergeMacroTotals(data.totals);
     renderSummaryRing();
 }
 
-function updateDailySummaryFromItems(totalKcal, itemCount) {
+function updateDailySummaryFromItems(totalKcal, itemCount, totals) {
     sessionTotalKcal = totalKcal;
+    sessionProteinG = null;
+    sessionCarbsG = null;
+    sessionFatG = null;
+    sessionMacroPartial = true;
+    mergeMacroTotals(totals);
     renderSummaryRing();
+}
+
+function mergeMacroTotals(totals) {
+    if (!totals || totals.partial) {
+        sessionMacroPartial = true;
+        return;
+    }
+    sessionMacroPartial = false;
+    sessionProteinG = (sessionProteinG || 0) + (totals.protein_g || 0);
+    sessionCarbsG = (sessionCarbsG || 0) + (totals.carbs_g || 0);
+    sessionFatG = (sessionFatG || 0) + (totals.fat_g || 0);
+}
+
+function macroText(value) {
+    return value == null || sessionMacroPartial ? "N/A" : Math.round(value) + "g";
+}
+
+function macroPct(value, target) {
+    return value == null || sessionMacroPartial ? "0%" : Math.min(value / target * 100, 100) + "%";
 }
 
 function renderSummaryRing() {
@@ -239,16 +268,12 @@ function renderSummaryRing() {
     $("#meals-count").textContent = sessionMeals;
     $("#items-count").textContent = sessionItems;
 
-    const proteinG = Math.round(sessionTotalKcal * 0.25 / 4);
-    const carbsG = Math.round(sessionTotalKcal * 0.50 / 4);
-    const fatG = Math.round(sessionTotalKcal * 0.25 / 9);
-
-    $("#macro-protein").textContent = proteinG + "g";
-    $("#macro-carbs").textContent = carbsG + "g";
-    $("#macro-fat").textContent = fatG + "g";
-    $("#protein-bar").style.width = Math.min(proteinG / 150 * 100, 100) + "%";
-    $("#carbs-bar").style.width = Math.min(carbsG / 250 * 100, 100) + "%";
-    $("#fat-bar").style.width = Math.min(fatG / 65 * 100, 100) + "%";
+    $("#macro-protein").textContent = macroText(sessionProteinG);
+    $("#macro-carbs").textContent = macroText(sessionCarbsG);
+    $("#macro-fat").textContent = macroText(sessionFatG);
+    $("#protein-bar").style.width = macroPct(sessionProteinG, 150);
+    $("#carbs-bar").style.width = macroPct(sessionCarbsG, 250);
+    $("#fat-bar").style.width = macroPct(sessionFatG, 65);
 }
 
 // ── History ─────────────────────────────────────────────────────

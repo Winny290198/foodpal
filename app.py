@@ -281,8 +281,39 @@ USDA_SEARCH_URL = "https://api.nal.usda.gov/fdc/v1/foods/search"
 OFF_SEARCH_URL = "https://world.openfoodfacts.org/cgi/search.pl"
 
 
+def usda_food_id(food):
+    fdc_id = food.get("fdcId")
+    if fdc_id:
+        return f"usda:{fdc_id}"
+    name = (food.get("description") or "unknown").strip().lower().replace(" ", "-")
+    return f"usda:{name}"
+
+
+def parse_usda_nutrients(food):
+    nutrients = {
+        "kcal_per_100g": None,
+        "protein_per_100g": None,
+        "carbs_per_100g": None,
+        "fat_per_100g": None,
+    }
+    for nutrient in food.get("foodNutrients", []):
+        name = nutrient.get("nutrientName")
+        value = nutrient.get("value")
+        if value is None:
+            continue
+        if name == "Energy" and nutrient.get("unitName") == "KCAL":
+            nutrients["kcal_per_100g"] = round(value, 1)
+        elif name == "Protein":
+            nutrients["protein_per_100g"] = round(value, 1)
+        elif name == "Carbohydrate, by difference":
+            nutrients["carbs_per_100g"] = round(value, 1)
+        elif name == "Total lipid (fat)":
+            nutrients["fat_per_100g"] = round(value, 1)
+    return nutrients
+
+
 def usda_lookup(food_name):
-    """Look up kcal/100g from USDA FoodData Central."""
+    """Look up calories and macros per 100g from USDA FoodData Central."""
     try:
         resp = requests.get(
             USDA_SEARCH_URL,
@@ -295,13 +326,15 @@ def usda_lookup(food_name):
         if not foods:
             return None
         for food in foods:
-            for n in food.get("foodNutrients", []):
-                if n.get("nutrientName") == "Energy" and n.get("unitName") == "KCAL":
-                    return {
-                        "name": food.get("description", ""),
-                        "kcal_per_100g": round(n.get("value", 0), 1),
-                        "source": "USDA",
-                    }
+            nutrients = parse_usda_nutrients(food)
+            if nutrients["kcal_per_100g"] is not None:
+                return {
+                    "food_id": usda_food_id(food),
+                    "name": food.get("description", ""),
+                    "db_name": food.get("description", ""),
+                    "source": "USDA",
+                    **nutrients,
+                }
         return None
     except Exception:
         return None
@@ -406,9 +439,15 @@ def build_analysis(ingredients, nutrition_results):
         default_grams = get_default_grams(name)
         kcal_per_100g = nutri["kcal_per_100g"] if nutri else None
         source = nutri["source"] if nutri else None
-        db_name = nutri["name"] if nutri else None
+        db_name = (nutri.get("db_name") or nutri.get("name")) if nutri else None
+        protein_per_100g = nutri.get("protein_per_100g") if nutri else None
+        carbs_per_100g = nutri.get("carbs_per_100g") if nutri else None
+        fat_per_100g = nutri.get("fat_per_100g") if nutri else None
 
         kcal = round(kcal_per_100g * default_grams / 100) if kcal_per_100g else None
+        protein_g = round(protein_per_100g * default_grams / 100, 1) if protein_per_100g is not None else None
+        carbs_g = round(carbs_per_100g * default_grams / 100, 1) if carbs_per_100g is not None else None
+        fat_g = round(fat_per_100g * default_grams / 100, 1) if fat_per_100g is not None else None
 
         items.append({
             "name": name,
@@ -416,6 +455,12 @@ def build_analysis(ingredients, nutrition_results):
             "grams": default_grams,
             "kcal_per_100g": kcal_per_100g,
             "kcal": kcal,
+            "protein_per_100g": protein_per_100g,
+            "carbs_per_100g": carbs_per_100g,
+            "fat_per_100g": fat_per_100g,
+            "protein_g": protein_g,
+            "carbs_g": carbs_g,
+            "fat_g": fat_g,
             "source": source,
             "confidence": confidence,
             "item_id": item_id,
@@ -494,11 +539,180 @@ def ingredients_from_vision_agent(agent):
     ]
 
 
+def weight_agent(vision, session_id, gram_overrides=None):
+    gram_overrides = gram_overrides or {}
+    items = []
+    for item in vision.get("data", {}).get("items", []):
+        label = item.get("label", "")
+        item_id = item.get("item_id")
+        items.append({
+            "item_id": item_id,
+            "label": label,
+            "grams": gram_overrides.get(item_id, get_default_grams(label)),
+            "confidence": DEFAULT_ITEM_CONFIDENCE,
+            "method": "heuristic_default",
+        })
+    return {
+        "agent": "weight",
+        "session_id": session_id,
+        "status": "ok",
+        "confidence": DEFAULT_ITEM_CONFIDENCE,
+        "data": {"items": items},
+        "error": None,
+    }
+
+
+def rag_agent(vision, session_id, resolved_records=None):
+    items = []
+    confidences = []
+    safe_error = None
+    resolved_records = resolved_records or {}
+
+    for item in vision.get("data", {}).get("items", []):
+        item_id = item.get("item_id")
+        label = item.get("label", "")
+        record = resolved_records.get(item_id)
+        if record is None:
+            record = usda_lookup(label)
+        matches = []
+        selected_food_id = None
+        confidence = 0.0
+        if record:
+            match = {
+                "food_id": record.get("food_id") or f"usda:{label.strip().lower().replace(' ', '-')}",
+                "name": record.get("db_name") or record.get("name"),
+                "source": "USDA",
+                "score": 0.8,
+                "kcal_per_100g": record.get("kcal_per_100g"),
+                "protein_per_100g": record.get("protein_per_100g"),
+                "carbs_per_100g": record.get("carbs_per_100g"),
+                "fat_per_100g": record.get("fat_per_100g"),
+            }
+            matches.append(match)
+            selected_food_id = match["food_id"]
+            confidence = match["score"]
+        else:
+            safe_error = "usda_no_match"
+        confidences.append(confidence)
+        items.append({
+            "item_id": item_id,
+            "query_label": label,
+            "matches": matches,
+            "selected_food_id": selected_food_id,
+            "confidence": confidence,
+        })
+
+    overall_confidence = min(confidences) if confidences else DEFAULT_ITEM_CONFIDENCE
+    status = "ok" if all(item["matches"] for item in items) else "needs_confirmation"
+    return {
+        "agent": "rag",
+        "session_id": session_id,
+        "status": status,
+        "confidence": overall_confidence,
+        "data": {"items": items},
+        "error": safe_error if status != "ok" else None,
+    }
+
+
+def selected_rag_records(rag):
+    records = {}
+    for item in rag.get("data", {}).get("items", []):
+        matches = item.get("matches") or []
+        if matches:
+            records[item.get("item_id")] = matches[0]
+    return records
+
+
+def weight_records(weight):
+    return {
+        item.get("item_id"): item
+        for item in weight.get("data", {}).get("items", [])
+    }
+
+
+def macro_value(per_100g, grams):
+    if per_100g is None or grams is None:
+        return None
+    return round(per_100g * grams / 100, 1)
+
+
+def nutrition_totals(items):
+    calories = sum(item["kcal"] for item in items if item.get("kcal") is not None)
+    protein_values = [item.get("protein_g") for item in items]
+    carbs_values = [item.get("carbs_g") for item in items]
+    fat_values = [item.get("fat_g") for item in items]
+    partial = any(value is None for value in protein_values + carbs_values + fat_values)
+    return {
+        "calories": calories,
+        "protein_g": round(sum(value for value in protein_values if value is not None), 1),
+        "carbs_g": round(sum(value for value in carbs_values if value is not None), 1),
+        "fat_g": round(sum(value for value in fat_values if value is not None), 1),
+        "partial": partial,
+    }
+
+
+def nutrition_agent(vision, weight, rag, session_id):
+    weights = weight_records(weight)
+    rag_records = selected_rag_records(rag)
+    items = []
+    confidences = []
+
+    for vision_item in vision.get("data", {}).get("items", []):
+        item_id = vision_item.get("item_id")
+        label = vision_item.get("label", "")
+        weight_item = weights.get(item_id, {})
+        record = rag_records.get(item_id, {})
+        grams = weight_item.get("grams", get_default_grams(label))
+        kcal_per_100g = record.get("kcal_per_100g")
+        protein_per_100g = record.get("protein_per_100g")
+        carbs_per_100g = record.get("carbs_per_100g")
+        fat_per_100g = record.get("fat_per_100g")
+        confidence = min(
+            normalize_confidence(vision_item.get("confidence")),
+            normalize_confidence(weight_item.get("confidence")),
+            normalize_confidence(record.get("score")) if record else 0.0,
+        )
+        confidences.append(confidence)
+        items.append({
+            "item_id": item_id,
+            "food_id": record.get("food_id"),
+            "name": label,
+            "db_name": record.get("name"),
+            "grams": grams,
+            "kcal_per_100g": kcal_per_100g,
+            "kcal": round(kcal_per_100g * grams / 100) if kcal_per_100g is not None else None,
+            "protein_per_100g": protein_per_100g,
+            "carbs_per_100g": carbs_per_100g,
+            "fat_per_100g": fat_per_100g,
+            "protein_g": macro_value(protein_per_100g, grams),
+            "carbs_g": macro_value(carbs_per_100g, grams),
+            "fat_g": macro_value(fat_per_100g, grams),
+            "source": record.get("source") if record else None,
+            "confidence": confidence,
+        })
+
+    totals = nutrition_totals(items)
+    overall_confidence = min(confidences) if confidences else DEFAULT_ITEM_CONFIDENCE
+    status = "ok" if all(item.get("kcal") is not None for item in items) else "needs_confirmation"
+    return {
+        "agent": "nutrition",
+        "session_id": session_id,
+        "status": status,
+        "confidence": overall_confidence,
+        "data": {
+            "items": items,
+            "totals": totals,
+            "total_kcal": totals["calories"],
+        },
+        "error": None if status == "ok" else "missing_nutrition_data",
+    }
+
+
 def build_demo_items_from_vision(vision):
     demo_nutrition = {
-        "grilled chicken breast": {"db_name": "Chicken breast, grilled", "grams": 170, "kcal_per_100g": 165.0, "kcal": 281},
-        "white rice": {"db_name": "Rice, white, cooked", "grams": 150, "kcal_per_100g": 130.0, "kcal": 195},
-        "steamed broccoli": {"db_name": "Broccoli, cooked", "grams": 90, "kcal_per_100g": 35.0, "kcal": 32},
+        "grilled chicken breast": {"db_name": "Chicken breast, grilled", "grams": 170, "kcal_per_100g": 165.0, "kcal": 281, "protein_per_100g": 31.0, "carbs_per_100g": 0.0, "fat_per_100g": 3.6},
+        "white rice": {"db_name": "Rice, white, cooked", "grams": 150, "kcal_per_100g": 130.0, "kcal": 195, "protein_per_100g": 2.7, "carbs_per_100g": 28.2, "fat_per_100g": 0.3},
+        "steamed broccoli": {"db_name": "Broccoli, cooked", "grams": 90, "kcal_per_100g": 35.0, "kcal": 32, "protein_per_100g": 2.4, "carbs_per_100g": 7.2, "fat_per_100g": 0.4},
     }
     items = []
     for agent_item in vision.get("data", {}).get("items", []):
@@ -510,6 +724,12 @@ def build_demo_items_from_vision(vision):
             "grams": nutrition.get("grams", 100),
             "kcal_per_100g": nutrition.get("kcal_per_100g"),
             "kcal": nutrition.get("kcal"),
+            "protein_per_100g": nutrition.get("protein_per_100g"),
+            "carbs_per_100g": nutrition.get("carbs_per_100g"),
+            "fat_per_100g": nutrition.get("fat_per_100g"),
+            "protein_g": macro_value(nutrition.get("protein_per_100g"), nutrition.get("grams", 100)),
+            "carbs_g": macro_value(nutrition.get("carbs_per_100g"), nutrition.get("grams", 100)),
+            "fat_g": macro_value(nutrition.get("fat_per_100g"), nutrition.get("grams", 100)),
             "source": "USDA",
             "confidence": normalize_confidence(agent_item.get("confidence")),
             "item_id": agent_item.get("item_id"),
@@ -517,10 +737,25 @@ def build_demo_items_from_vision(vision):
     return items
 
 
+def demo_resolved_records(vision):
+    records_by_label = {
+        "grilled chicken breast": {"food_id": "usda:demo-chicken-breast", "db_name": "Chicken breast, grilled", "name": "Chicken breast, grilled", "source": "USDA", "kcal_per_100g": 165.0, "protein_per_100g": 31.0, "carbs_per_100g": 0.0, "fat_per_100g": 3.6},
+        "white rice": {"food_id": "usda:demo-white-rice", "db_name": "Rice, white, cooked", "name": "Rice, white, cooked", "source": "USDA", "kcal_per_100g": 130.0, "protein_per_100g": 2.7, "carbs_per_100g": 28.2, "fat_per_100g": 0.3},
+        "steamed broccoli": {"food_id": "usda:demo-broccoli", "db_name": "Broccoli, cooked", "name": "Broccoli, cooked", "source": "USDA", "kcal_per_100g": 35.0, "protein_per_100g": 2.4, "carbs_per_100g": 7.2, "fat_per_100g": 0.4},
+    }
+    records = {}
+    for item in vision.get("data", {}).get("items", []):
+        record = records_by_label.get(item.get("label", ""))
+        if record:
+            records[item.get("item_id")] = record
+    return records
+
+
 def run_foodpal_orchestrator(image_path, mode, api_key=None, session_id=None):
     session_id = session_id or uuid.uuid4().hex
     t0 = time.time()
 
+    agents = []
     if mode == "demo":
         demo_items = [
             {"name": "grilled chicken breast", "confidence": 0.92},
@@ -528,25 +763,30 @@ def run_foodpal_orchestrator(image_path, mode, api_key=None, session_id=None):
             {"name": "steamed broccoli", "confidence": 0.88},
         ]
         vision = vision_agent(image_path, api_key, session_id, demo_items=demo_items)
-        items = build_demo_items_from_vision(vision)
+        weight = weight_agent(vision, session_id, gram_overrides={"i1": 170, "i2": 150, "i3": 90})
+        rag = rag_agent(vision, session_id, resolved_records=demo_resolved_records(vision))
     elif mode == "ai":
         vision = vision_agent(image_path, api_key, session_id)
-        ingredients = ingredients_from_vision_agent(vision)
         # Weight and RAG are independent after Vision and can be parallelized later.
-        nutrition_results = lookup_all_nutrition(ingredients)
-        items = build_analysis(ingredients, nutrition_results)
+        weight = weight_agent(vision, session_id)
+        rag = rag_agent(vision, session_id)
     else:
         raise ValueError(f"Unknown mode: {mode}")
 
-    total_kcal = sum(it["kcal"] for it in items if it["kcal"])
+    nutrition = nutrition_agent(vision, weight, rag, session_id)
+    items = nutrition["data"]["items"]
+    totals = nutrition["data"]["totals"]
+    total_kcal = nutrition["data"]["total_kcal"]
+    agents.extend([vision, weight, rag, nutrition])
     result = apply_agent_envelope({
         "analyzed_at": datetime.now(timezone.utc).isoformat(),
         "mode": mode,
         "items": items,
         "total_kcal": total_kcal,
+        "totals": totals,
         "latency_seconds": round(time.time() - t0, 2),
         "session_id": session_id,
-        "agents": [vision],
+        "agents": agents,
     })
     result["agent_summary"] = agent_summary_from_agents(session_id, result["agents"])
     return result
@@ -711,10 +951,22 @@ def recalculate():
     for item in items:
         grams = item.get("grams", 0)
         kcal_per_100g = item.get("kcal_per_100g")
-        kcal = round(kcal_per_100g * grams / 100) if kcal_per_100g and grams else None
-        updated.append({**item, "kcal": kcal, "grams": grams})
-    total_kcal = sum(it["kcal"] for it in updated if it["kcal"])
-    return jsonify({"items": updated, "total_kcal": total_kcal})
+        protein_per_100g = item.get("protein_per_100g")
+        carbs_per_100g = item.get("carbs_per_100g")
+        fat_per_100g = item.get("fat_per_100g")
+        kcal = round(kcal_per_100g * grams / 100) if kcal_per_100g is not None and grams is not None else None
+        updated.append({
+            **item,
+            "kcal": kcal,
+            "grams": grams,
+            "protein_g": macro_value(protein_per_100g, grams),
+            "carbs_g": macro_value(carbs_per_100g, grams),
+            "fat_g": macro_value(fat_per_100g, grams),
+        })
+    total_kcal = sum(it["kcal"] for it in updated if it.get("kcal") is not None)
+    totals = nutrition_totals(updated)
+    totals["calories"] = total_kcal
+    return jsonify({"items": updated, "total_kcal": total_kcal, "totals": totals})
 
 
 @app.route("/history")
@@ -749,6 +1001,6 @@ if __name__ == "__main__":
     print("  =================================")
     key = get_api_key()
     print(f"  Vision AI:  {'Ready (OpenAI ' + OPENAI_VISION_MODEL + ')' if key else 'Not configured'}")
-    print(f"  Nutrition:  USDA + Open Food Facts")
+    print(f"  Nutrition:  USDA FoodData Central")
     print(f"\n  Open http://localhost:5000\n")
     app.run(debug=os.environ.get("FLASK_DEBUG") == "1", host="0.0.0.0", port=5000)
