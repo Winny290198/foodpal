@@ -123,6 +123,8 @@ def allowed_file(filename):
 # ── Step 1: OpenAI Vision → Identify ingredients ────────────────
 
 OPENAI_VISION_MODEL = "gpt-4o-mini"
+DEFAULT_ITEM_CONFIDENCE = 0.5
+CONFIDENCE_CONFIRM_THRESHOLD = 0.5
 
 
 def resize_for_api(image_path, max_dim=512):
@@ -159,8 +161,30 @@ def call_openai_vision(api_key, messages):
     return resp
 
 
+def normalize_confidence(value):
+    """Normalize self-reported/heuristic confidence to the 0.0-1.0 range."""
+    try:
+        confidence = float(value)
+    except (TypeError, ValueError):
+        return DEFAULT_ITEM_CONFIDENCE
+    return max(0.0, min(1.0, confidence))
+
+
+def normalize_ingredient_item(item):
+    if isinstance(item, str):
+        return {"name": item, "confidence": DEFAULT_ITEM_CONFIDENCE}
+    if isinstance(item, dict):
+        name = item.get("name") or item.get("item") or item.get("food")
+        if name:
+            return {
+                "name": str(name),
+                "confidence": normalize_confidence(item.get("confidence")),
+            }
+    return {"name": str(item), "confidence": DEFAULT_ITEM_CONFIDENCE}
+
+
 def extract_ingredient_names(raw_text):
-    """Parse AI response into a list of ingredient name strings, handling various formats."""
+    """Parse AI response into ingredient dicts, handling strings for compatibility."""
     raw = raw_text.strip()
 
     if raw.startswith("```"):
@@ -176,14 +200,9 @@ def extract_ingredient_names(raw_text):
         try:
             parsed = json.loads(raw[arr_start:arr_end])
             if isinstance(parsed, list) and len(parsed) > 0:
-                names = []
-                for item in parsed:
-                    if isinstance(item, str):
-                        names.append(item)
-                    elif isinstance(item, dict):
-                        names.append(item.get("name") or item.get("item") or item.get("food") or str(item))
-                if names:
-                    return names
+                items = [normalize_ingredient_item(item) for item in parsed]
+                if items:
+                    return items
         except json.JSONDecodeError:
             pass
 
@@ -195,14 +214,9 @@ def extract_ingredient_names(raw_text):
             parsed = json.loads(raw[obj_start:obj_end])
             for key in ("items", "ingredients", "foods", "food_items"):
                 if key in parsed and isinstance(parsed[key], list):
-                    names = []
-                    for item in parsed[key]:
-                        if isinstance(item, str):
-                            names.append(item)
-                        elif isinstance(item, dict):
-                            names.append(item.get("name") or item.get("item") or str(item))
-                    if names:
-                        return names
+                    items = [normalize_ingredient_item(item) for item in parsed[key]]
+                    if items:
+                        return items
         except json.JSONDecodeError:
             pass
 
@@ -210,20 +224,20 @@ def extract_ingredient_names(raw_text):
     lines = [l.strip().lstrip("0123456789.-)*) ").strip() for l in raw.replace(",", "\n").split("\n")]
     names = [l for l in lines if l and len(l) > 1 and len(l) < 60]
     if names:
-        return names[:10]
+        return [normalize_ingredient_item(name) for name in names[:10]]
 
     return None
 
 
 def identify_ingredients(image_path, api_key):
-    """Step 1: Use OpenAI Vision to identify food items in image. Returns list of ingredient names."""
+    """Step 1: Use OpenAI Vision to identify food items in image."""
     data_url = image_to_data_url(image_path)
 
     prompt = (
         "What EDIBLE food items are in this image? "
         "Only list actual food and drinks. Do NOT include plates, bowls, utensils, chopsticks, napkins, or any non-food objects. "
-        "Respond as a JSON array of strings. Example:\n"
-        '["grilled chicken breast", "white rice", "steamed broccoli"]'
+        "Respond as a JSON array of objects with name and self-reported confidence from 0.0 to 1.0. Example:\n"
+        '[{"name":"grilled chicken breast","confidence":0.91},{"name":"white rice","confidence":0.78}]'
     )
 
     messages = [{"role": "user", "content": [
@@ -248,11 +262,11 @@ def identify_ingredients(image_path, api_key):
 
         print(f"[Vision] {OPENAI_VISION_MODEL}: {raw[:200]}")
 
-        names = extract_ingredient_names(raw)
-        if not names:
+        ingredients = extract_ingredient_names(raw)
+        if not ingredients:
             raise ValueError("Could not identify food items. Please try a clearer photo.")
 
-        return names
+        return ingredients
 
     except requests.exceptions.RequestException as e:
         print(f"[Vision] Network error: {e}")
@@ -333,8 +347,9 @@ def lookup_nutrition(food_name):
 
 def lookup_all_nutrition(ingredient_names):
     """Parallel lookup of all ingredients. Returns list of nutrition dicts."""
+    names = [item.get("name", "") if isinstance(item, dict) else str(item) for item in ingredient_names]
     with ThreadPoolExecutor(max_workers=6) as pool:
-        results = list(pool.map(lookup_nutrition, ingredient_names))
+        results = list(pool.map(lookup_nutrition, names))
     return results
 
 
@@ -379,7 +394,13 @@ def get_default_grams(name):
 def build_analysis(ingredients, nutrition_results):
     """Combine AI-identified ingredients with database nutrition data."""
     items = []
-    for name, nutri in zip(ingredients, nutrition_results):
+    for ingredient, nutri in zip(ingredients, nutrition_results):
+        if isinstance(ingredient, dict):
+            name = ingredient.get("name", "")
+            confidence = normalize_confidence(ingredient.get("confidence"))
+        else:
+            name = str(ingredient)
+            confidence = DEFAULT_ITEM_CONFIDENCE
         default_grams = get_default_grams(name)
         kcal_per_100g = nutri["kcal_per_100g"] if nutri else None
         source = nutri["source"] if nutri else None
@@ -394,9 +415,19 @@ def build_analysis(ingredients, nutrition_results):
             "kcal_per_100g": kcal_per_100g,
             "kcal": kcal,
             "source": source,
+            "confidence": confidence,
         })
 
     return items
+
+
+def apply_agent_envelope(result):
+    item_confidences = [normalize_confidence(item.get("confidence")) for item in result.get("items", [])]
+    overall_confidence = min(item_confidences) if item_confidences else DEFAULT_ITEM_CONFIDENCE
+    result["confidence"] = overall_confidence
+    result["status"] = "needs_confirmation" if overall_confidence < CONFIDENCE_CONFIRM_THRESHOLD else "ok"
+    result["error"] = None
+    return result
 
 
 # ── Full analysis pipeline ──────────────────────────────────────
@@ -413,31 +444,31 @@ def ai_analyze(image_path, api_key):
     total_kcal = sum(it["kcal"] for it in items if it["kcal"])
     latency = time.time() - t0
 
-    return {
+    return apply_agent_envelope({
         "analyzed_at": datetime.now(timezone.utc).isoformat(),
         "mode": "ai",
         "items": items,
         "total_kcal": total_kcal,
         "latency_seconds": round(latency, 2),
-    }
+    })
 
 
 def demo_analyze(image_path):
     time.sleep(0.3)
-    return {
+    return apply_agent_envelope({
         "analyzed_at": datetime.now(timezone.utc).isoformat(),
         "mode": "demo",
         "items": [
             {"name": "grilled chicken breast", "db_name": "Chicken breast, grilled", "grams": 170,
-             "kcal_per_100g": 165.0, "kcal": 281, "source": "USDA"},
+             "kcal_per_100g": 165.0, "kcal": 281, "source": "USDA", "confidence": 0.92},
             {"name": "white rice", "db_name": "Rice, white, cooked", "grams": 150,
-             "kcal_per_100g": 130.0, "kcal": 195, "source": "USDA"},
+             "kcal_per_100g": 130.0, "kcal": 195, "source": "USDA", "confidence": 0.84},
             {"name": "steamed broccoli", "db_name": "Broccoli, cooked", "grams": 90,
-             "kcal_per_100g": 35.0, "kcal": 32, "source": "USDA"},
+             "kcal_per_100g": 35.0, "kcal": 32, "source": "USDA", "confidence": 0.88},
         ],
         "total_kcal": 508,
         "latency_seconds": 0.3,
-    }
+    })
 
 
 # ── Routes: Auth ────────────────────────────────────────────────
