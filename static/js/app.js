@@ -133,6 +133,7 @@ function renderItemsTable(items, totalKcal, latency) {
 
     let rows = "";
     items.forEach((item, i) => {
+        const lowConfidence = item.confidence != null && item.confidence < 0.5 && !item.corrected;
         const sourceBadge = item.source
             ? `<span class="source-badge source-${item.source === 'USDA' ? 'usda' : 'off'}">${esc(item.source)}</span>`
             : `<span class="source-badge source-none">No data</span>`;
@@ -141,10 +142,11 @@ function renderItemsTable(items, totalKcal, latency) {
         const kcalPer100 = item.kcal_per_100g != null ? item.kcal_per_100g : "--";
 
         rows += `
-            <tr class="item-row" data-index="${i}">
+            <tr class="item-row${lowConfidence ? ' low-confidence' : ''}" data-index="${i}">
                 <td class="col-name">
-                    <div class="food-name">${esc(item.name)}</div>
+                    <input type="text" class="label-input" value="${esc(item.name || '')}" data-index="${i}">
                     <div class="food-db-name">${item.db_name ? esc(item.db_name) : ''}</div>
+                    ${lowConfidence ? '<div class="food-db-name">Low confidence - please confirm</div>' : ''}
                 </td>
                 <td class="col-kcal100">${kcalPer100}</td>
                 <td class="col-source">${sourceBadge}</td>
@@ -153,7 +155,10 @@ function renderItemsTable(items, totalKcal, latency) {
                            min="1" max="9999" data-index="${i}">
                     <span class="weight-unit">g</span>
                 </td>
-                <td class="col-kcal"><strong>${kcalDisplay}</strong></td>
+                <td class="col-kcal">
+                    <strong>${kcalDisplay}</strong>
+                    <button class="btn btn-outline btn-sm" onclick="correctItem(${i})">Correct</button>
+                </td>
             </tr>`;
     });
 
@@ -207,6 +212,46 @@ async function recalculate() {
         updateDailySummaryFromItems(data.total_kcal, data.items.length, data.totals);
     } catch (err) {
         showError("Failed to recalculate.");
+    }
+}
+
+async function correctItem(index) {
+    const item = currentItems[index];
+    const labelInput = $(`.label-input[data-index="${index}"]`);
+    const weightInput = $(`.weight-input[data-index="${index}"]`);
+    if (!item || !labelInput || !weightInput) return;
+
+    const label = labelInput.value.trim();
+    const grams = parseInt(weightInput.value) || 0;
+    if (!label) {
+        showError("Please enter a food label.");
+        return;
+    }
+
+    try {
+        const resp = await fetch("/correct-item", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                item_id: item.item_id,
+                label,
+                grams,
+                items: currentItems,
+            }),
+        });
+        const data = await resp.json();
+        if (!resp.ok) {
+            showError("Failed to apply correction.");
+            return;
+        }
+        currentItems = data.items;
+        renderItemsTable(data.items, data.total_kcal, null);
+        updateDailySummaryFromItems(data.total_kcal, data.items.length, data.totals);
+        if (data.warning) {
+            showError(data.warning);
+        }
+    } catch (err) {
+        showError("Failed to apply correction.");
     }
 }
 

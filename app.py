@@ -651,6 +651,22 @@ def nutrition_totals(items):
     }
 
 
+def recompute_item_nutrition(item):
+    grams = item.get("grams", 0)
+    kcal_per_100g = item.get("kcal_per_100g")
+    protein_per_100g = item.get("protein_per_100g")
+    carbs_per_100g = item.get("carbs_per_100g")
+    fat_per_100g = item.get("fat_per_100g")
+    return {
+        **item,
+        "grams": grams,
+        "kcal": round(kcal_per_100g * grams / 100) if kcal_per_100g is not None and grams is not None else None,
+        "protein_g": macro_value(protein_per_100g, grams),
+        "carbs_g": macro_value(carbs_per_100g, grams),
+        "fat_g": macro_value(fat_per_100g, grams),
+    }
+
+
 def nutrition_agent(vision, weight, rag, session_id):
     weights = weight_records(weight)
     rag_records = selected_rag_records(rag)
@@ -1018,6 +1034,93 @@ def analyze():
     return jsonify(result)
 
 
+@app.route("/correct-item", methods=["POST"])
+@login_required
+def correct_item():
+    """Correct one current-meal item without persisting the correction."""
+    data = request.get_json(silent=True) or {}
+    items = data.get("items", [])
+    item_id = data.get("item_id")
+    label = (data.get("label") or "").strip()
+    try:
+        grams = float(data.get("grams", 0))
+    except (TypeError, ValueError):
+        grams = 0
+
+    if not item_id or not label or not isinstance(items, list):
+        return jsonify({"error": "invalid_correction"}), 400
+
+    target_index = next(
+        (
+            idx for idx, item in enumerate(items)
+            if isinstance(item, dict) and item.get("item_id") == item_id
+        ),
+        None,
+    )
+    if target_index is None:
+        return jsonify({"error": "item_not_found"}), 404
+
+    current_item = items[target_index] if isinstance(items[target_index], dict) else {}
+    record = usda_lookup(label)
+    warning = None
+
+    if record:
+        corrected_item = {
+            **current_item,
+            "item_id": item_id,
+            "food_id": record.get("food_id"),
+            "name": label,
+            "db_name": record.get("db_name") or record.get("name"),
+            "grams": grams,
+            "kcal_per_100g": record.get("kcal_per_100g"),
+            "protein_per_100g": record.get("protein_per_100g"),
+            "carbs_per_100g": record.get("carbs_per_100g"),
+            "fat_per_100g": record.get("fat_per_100g"),
+            "source": record.get("source"),
+            "confidence": 1.0,
+            "corrected": True,
+        }
+    else:
+        warning = "No USDA match found for corrected label."
+        corrected_item = {
+            **current_item,
+            "item_id": item_id,
+            "food_id": None,
+            "name": label,
+            "db_name": None,
+            "grams": grams,
+            "kcal_per_100g": None,
+            "protein_per_100g": None,
+            "carbs_per_100g": None,
+            "fat_per_100g": None,
+            "source": None,
+            "confidence": 1.0,
+            "corrected": True,
+        }
+
+    updated = []
+    for idx, item in enumerate(items):
+        item_data = corrected_item if idx == target_index else item
+        if not isinstance(item_data, dict):
+            item_data = {}
+        updated.append(recompute_item_nutrition(item_data))
+
+    total_kcal = sum(it["kcal"] for it in updated if it.get("kcal") is not None)
+    totals = nutrition_totals(updated)
+    totals["calories"] = total_kcal
+
+    response = {
+        "item": updated[target_index],
+        "items": updated,
+        "total_kcal": total_kcal,
+        "totals": totals,
+        "correction_applied": True,
+    }
+    if warning:
+        response["warning"] = warning
+    return jsonify(response)
+
+
 @app.route("/recalculate", methods=["POST"])
 @login_required
 def recalculate():
@@ -1026,20 +1129,7 @@ def recalculate():
     items = data.get("items", [])
     updated = []
     for item in items:
-        grams = item.get("grams", 0)
-        kcal_per_100g = item.get("kcal_per_100g")
-        protein_per_100g = item.get("protein_per_100g")
-        carbs_per_100g = item.get("carbs_per_100g")
-        fat_per_100g = item.get("fat_per_100g")
-        kcal = round(kcal_per_100g * grams / 100) if kcal_per_100g is not None and grams is not None else None
-        updated.append({
-            **item,
-            "kcal": kcal,
-            "grams": grams,
-            "protein_g": macro_value(protein_per_100g, grams),
-            "carbs_g": macro_value(carbs_per_100g, grams),
-            "fat_g": macro_value(fat_per_100g, grams),
-        })
+        updated.append(recompute_item_nutrition(item))
     total_kcal = sum(it["kcal"] for it in updated if it.get("kcal") is not None)
     totals = nutrition_totals(updated)
     totals["calories"] = total_kcal
