@@ -398,9 +398,11 @@ def build_analysis(ingredients, nutrition_results):
         if isinstance(ingredient, dict):
             name = ingredient.get("name", "")
             confidence = normalize_confidence(ingredient.get("confidence"))
+            item_id = ingredient.get("item_id")
         else:
             name = str(ingredient)
             confidence = DEFAULT_ITEM_CONFIDENCE
+            item_id = None
         default_grams = get_default_grams(name)
         kcal_per_100g = nutri["kcal_per_100g"] if nutri else None
         source = nutri["source"] if nutri else None
@@ -416,6 +418,7 @@ def build_analysis(ingredients, nutrition_results):
             "kcal": kcal,
             "source": source,
             "confidence": confidence,
+            "item_id": item_id,
         })
 
     return items
@@ -432,43 +435,132 @@ def apply_agent_envelope(result):
 
 # ── Full analysis pipeline ──────────────────────────────────────
 
-def ai_analyze(image_path, api_key):
+def vision_agent(image_path, api_key, session_id, demo_items=None):
+    """Run Vision and return sanitized agent evidence."""
+    if demo_items is None:
+        ingredients = identify_ingredients(image_path, api_key)
+    else:
+        ingredients = [
+            {"name": item.get("name", ""), "confidence": normalize_confidence(item.get("confidence"))}
+            for item in demo_items
+        ]
+
+    agent_items = []
+    for index, ingredient in enumerate(ingredients, start=1):
+        if isinstance(ingredient, dict):
+            label = ingredient.get("name", "")
+            confidence = normalize_confidence(ingredient.get("confidence"))
+        else:
+            label = str(ingredient)
+            confidence = DEFAULT_ITEM_CONFIDENCE
+        agent_items.append({"item_id": f"i{index}", "label": label, "confidence": confidence})
+
+    item_confidences = [item["confidence"] for item in agent_items]
+    overall_confidence = min(item_confidences) if item_confidences else DEFAULT_ITEM_CONFIDENCE
+    status = "needs_confirmation" if overall_confidence < CONFIDENCE_CONFIRM_THRESHOLD else "ok"
+
+    return {
+        "agent": "vision",
+        "session_id": session_id,
+        "status": status,
+        "confidence": overall_confidence,
+        "data": {"items": agent_items},
+        "error": None,
+    }
+
+
+def agent_summary_from_agents(session_id, agents):
+    return {
+        "session_id": session_id,
+        "agents": [
+            {
+                "agent": agent.get("agent"),
+                "status": agent.get("status"),
+                "confidence": agent.get("confidence"),
+            }
+            for agent in agents
+        ],
+    }
+
+
+def ingredients_from_vision_agent(agent):
+    return [
+        {
+            "name": item.get("label", ""),
+            "confidence": normalize_confidence(item.get("confidence")),
+            "item_id": item.get("item_id"),
+        }
+        for item in agent.get("data", {}).get("items", [])
+    ]
+
+
+def build_demo_items_from_vision(vision):
+    demo_nutrition = {
+        "grilled chicken breast": {"db_name": "Chicken breast, grilled", "grams": 170, "kcal_per_100g": 165.0, "kcal": 281},
+        "white rice": {"db_name": "Rice, white, cooked", "grams": 150, "kcal_per_100g": 130.0, "kcal": 195},
+        "steamed broccoli": {"db_name": "Broccoli, cooked", "grams": 90, "kcal_per_100g": 35.0, "kcal": 32},
+    }
+    items = []
+    for agent_item in vision.get("data", {}).get("items", []):
+        label = agent_item.get("label", "")
+        nutrition = demo_nutrition.get(label, {})
+        items.append({
+            "name": label,
+            "db_name": nutrition.get("db_name"),
+            "grams": nutrition.get("grams", 100),
+            "kcal_per_100g": nutrition.get("kcal_per_100g"),
+            "kcal": nutrition.get("kcal"),
+            "source": "USDA",
+            "confidence": normalize_confidence(agent_item.get("confidence")),
+            "item_id": agent_item.get("item_id"),
+        })
+    return items
+
+
+def run_foodpal_orchestrator(image_path, mode, api_key=None, session_id=None):
+    session_id = session_id or uuid.uuid4().hex
     t0 = time.time()
 
-    ingredients = identify_ingredients(image_path, api_key)
-
-    nutrition_results = lookup_all_nutrition(ingredients)
-
-    items = build_analysis(ingredients, nutrition_results)
+    if mode == "demo":
+        demo_items = [
+            {"name": "grilled chicken breast", "confidence": 0.92},
+            {"name": "white rice", "confidence": 0.84},
+            {"name": "steamed broccoli", "confidence": 0.88},
+        ]
+        vision = vision_agent(image_path, api_key, session_id, demo_items=demo_items)
+        items = build_demo_items_from_vision(vision)
+    elif mode == "ai":
+        vision = vision_agent(image_path, api_key, session_id)
+        ingredients = ingredients_from_vision_agent(vision)
+        # Weight and RAG are independent after Vision and can be parallelized later.
+        nutrition_results = lookup_all_nutrition(ingredients)
+        items = build_analysis(ingredients, nutrition_results)
+    else:
+        raise ValueError(f"Unknown mode: {mode}")
 
     total_kcal = sum(it["kcal"] for it in items if it["kcal"])
-    latency = time.time() - t0
-
-    return apply_agent_envelope({
+    result = apply_agent_envelope({
         "analyzed_at": datetime.now(timezone.utc).isoformat(),
-        "mode": "ai",
+        "mode": mode,
         "items": items,
         "total_kcal": total_kcal,
-        "latency_seconds": round(latency, 2),
+        "latency_seconds": round(time.time() - t0, 2),
+        "session_id": session_id,
+        "agents": [vision],
     })
+    result["agent_summary"] = agent_summary_from_agents(session_id, result["agents"])
+    return result
 
 
-def demo_analyze(image_path):
+def ai_analyze(image_path, api_key, session_id=None):
+    return run_foodpal_orchestrator(image_path, "ai", api_key=api_key, session_id=session_id)
+
+
+def demo_analyze(image_path, session_id=None):
     time.sleep(0.3)
-    return apply_agent_envelope({
-        "analyzed_at": datetime.now(timezone.utc).isoformat(),
-        "mode": "demo",
-        "items": [
-            {"name": "grilled chicken breast", "db_name": "Chicken breast, grilled", "grams": 170,
-             "kcal_per_100g": 165.0, "kcal": 281, "source": "USDA", "confidence": 0.92},
-            {"name": "white rice", "db_name": "Rice, white, cooked", "grams": 150,
-             "kcal_per_100g": 130.0, "kcal": 195, "source": "USDA", "confidence": 0.84},
-            {"name": "steamed broccoli", "db_name": "Broccoli, cooked", "grams": 90,
-             "kcal_per_100g": 35.0, "kcal": 32, "source": "USDA", "confidence": 0.88},
-        ],
-        "total_kcal": 508,
-        "latency_seconds": 0.3,
-    })
+    result = run_foodpal_orchestrator(image_path, "demo", session_id=session_id)
+    result["latency_seconds"] = 0.3
+    return result
 
 
 # ── Routes: Auth ────────────────────────────────────────────────
@@ -577,15 +669,16 @@ def analyze():
     file.save(filepath)
 
     mode = request.form.get("mode", "ai")
+    session_id = uuid.uuid4().hex
 
     try:
         if mode == "ai":
             api_key = get_api_key()
             if not api_key:
                 return jsonify({"error": "API key not configured. Try Demo mode."}), 503
-            result = ai_analyze(filepath, api_key)
+            result = ai_analyze(filepath, api_key, session_id=session_id)
         elif mode == "demo":
-            result = demo_analyze(filepath)
+            result = demo_analyze(filepath, session_id=session_id)
         else:
             return jsonify({"error": f"Unknown mode: {mode}"}), 400
     except json.JSONDecodeError:
