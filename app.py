@@ -74,6 +74,25 @@ def init_db():
             FOREIGN KEY (user_id) REFERENCES users(id)
         )
     """)
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS agent_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            session_id TEXT,
+            meal_id INTEGER,
+            agent_name TEXT,
+            provider TEXT,
+            model TEXT,
+            tokens_in INTEGER,
+            tokens_out INTEGER,
+            total_tokens INTEGER,
+            cost_usd REAL,
+            latency_ms INTEGER,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (user_id) REFERENCES users(id),
+            FOREIGN KEY (meal_id) REFERENCES analyses(id)
+        )
+    """)
     db.commit()
     db.close()
 
@@ -122,9 +141,56 @@ def allowed_file(filename):
 
 # ── Step 1: OpenAI Vision → Identify ingredients ────────────────
 
-OPENAI_VISION_MODEL = "gpt-4o-mini"
+OPENAI_VISION_MODEL = os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
+OPENROUTER_VISION_MODEL = os.environ.get("OPENROUTER_MODEL", "openai/gpt-4o-mini")
+OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions"
 DEFAULT_ITEM_CONFIDENCE = 0.5
 CONFIDENCE_CONFIRM_THRESHOLD = 0.5
+
+
+def get_llm_provider():
+    provider = os.environ.get("LLM_PROVIDER", "openai").strip().lower()
+    return provider if provider in {"openai", "openrouter"} else "openai"
+
+
+def get_openrouter_api_key():
+    return os.environ.get("OPENROUTER_API_KEY")
+
+
+def usage_from_response(data):
+    usage = data.get("usage")
+    if not isinstance(usage, dict):
+        return None
+    return {
+        "prompt_tokens": usage.get("prompt_tokens"),
+        "completion_tokens": usage.get("completion_tokens"),
+        "total_tokens": usage.get("total_tokens"),
+    }
+
+
+def metadata_cost_from_usage(data):
+    usage = data.get("usage") if isinstance(data, dict) else None
+    if not isinstance(usage, dict):
+        return None, "unknown"
+    cost = usage.get("cost") or usage.get("total_cost")
+    try:
+        return (round(float(cost), 8), "provider_usage") if cost is not None else (None, "unknown")
+    except (TypeError, ValueError):
+        return None, "unknown"
+
+
+def zero_cost_agent(agent, brain_type, tool, latency_ms):
+    return {
+        **agent,
+        "brain_type": brain_type,
+        "provider": None,
+        "model": None,
+        "tool": tool,
+        "latency_ms": latency_ms,
+        "usage": None,
+        "cost_estimate_usd": 0.0,
+        "cost_source": "zero_cost",
+    }
 
 
 def resize_for_api(image_path, max_dim=512):
@@ -148,17 +214,46 @@ def image_to_data_url(image_path):
     return f"data:{mime};base64,{b64}"
 
 
-def call_openai_vision(api_key, messages):
+def call_openai_vision(api_key, messages, model=None):
+    model = model or OPENAI_VISION_MODEL
     resp = requests.post(
         "https://api.openai.com/v1/chat/completions",
         headers={
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
         },
-        json={"model": OPENAI_VISION_MODEL, "messages": messages, "temperature": 0.1, "max_tokens": 256},
+        json={"model": model, "messages": messages, "temperature": 0.1, "max_tokens": 256},
         timeout=20,
     )
     return resp
+
+
+def call_openrouter_vision(api_key, messages, model=None):
+    model = model or OPENROUTER_VISION_MODEL
+    return requests.post(
+        OPENROUTER_API_URL,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+        json={"model": model, "messages": messages, "temperature": 0.1, "max_tokens": 256},
+        timeout=20,
+    )
+
+
+def call_vision_model(openai_api_key, messages):
+    provider = get_llm_provider()
+    if provider == "openrouter":
+        api_key = get_openrouter_api_key()
+        if not api_key:
+            raise ValueError("OpenRouter API key not configured. Try Demo mode.")
+        model = OPENROUTER_VISION_MODEL
+        response = call_openrouter_vision(api_key, messages, model=model)
+        return response, provider, model
+
+    model = OPENAI_VISION_MODEL
+    response = call_openai_vision(openai_api_key, messages, model=model)
+    return response, "openai", model
 
 
 def normalize_confidence(value):
@@ -230,7 +325,7 @@ def extract_ingredient_names(raw_text):
 
 
 def identify_ingredients(image_path, api_key):
-    """Step 1: Use OpenAI Vision to identify food items in image."""
+    """Step 1: Use the configured Vision model to identify food items."""
     data_url = image_to_data_url(image_path)
 
     prompt = (
@@ -245,32 +340,44 @@ def identify_ingredients(image_path, api_key):
         {"type": "image_url", "image_url": {"url": data_url}},
     ]}]
 
+    started = time.time()
+    provider = get_llm_provider()
+    model = OPENROUTER_VISION_MODEL if provider == "openrouter" else OPENAI_VISION_MODEL
+
     try:
-        r = call_openai_vision(api_key, messages)
+        r, provider, model = call_vision_model(api_key, messages)
+        latency_ms = int((time.time() - started) * 1000)
         if r.status_code != 200:
-            print(f"[Vision] OpenAI HTTP {r.status_code}: {r.text[:300]}")
+            print(f"[Vision] {provider} HTTP {r.status_code}")
             raise ValueError(f"Vision API error (HTTP {r.status_code}). Please try again.")
 
         data = r.json()
         if "error" in data:
-            print(f"[Vision] OpenAI API error: {data['error']}")
+            print(f"[Vision] {provider} API error")
             raise ValueError("Vision API error. Please try again.")
 
         raw = data.get("choices", [{}])[0].get("message", {}).get("content", "").strip()
         if not raw:
             raise ValueError("AI returned empty response. Please try again.")
 
-        print(f"[Vision] {OPENAI_VISION_MODEL}: {raw[:200]}")
-
         ingredients = extract_ingredient_names(raw)
         if not ingredients:
             raise ValueError("Could not identify food items. Please try a clearer photo.")
 
-        return ingredients
+        print(f"[Vision] {provider}/{model}: {len(ingredients)} item(s)")
+        cost_estimate, cost_source = metadata_cost_from_usage(data)
+        return ingredients, {
+            "provider": provider,
+            "model": model,
+            "latency_ms": latency_ms,
+            "usage": usage_from_response(data),
+            "cost_estimate_usd": cost_estimate,
+            "cost_source": cost_source,
+        }
 
-    except requests.exceptions.RequestException as e:
-        print(f"[Vision] Network error: {e}")
-        raise ValueError("Network error connecting to OpenAI. Please try again.")
+    except requests.exceptions.RequestException:
+        print(f"[Vision] {provider} network error")
+        raise ValueError("Network error connecting to Vision provider. Please try again.")
 
 
 # ── Step 2: USDA + Open Food Facts → kcal/100g ──────────────────
@@ -482,13 +589,22 @@ def apply_agent_envelope(result):
 
 def vision_agent(image_path, api_key, session_id, demo_items=None):
     """Run Vision and return sanitized agent evidence."""
+    started = time.time()
     if demo_items is None:
-        ingredients = identify_ingredients(image_path, api_key)
+        ingredients, model_metadata = identify_ingredients(image_path, api_key)
     else:
         ingredients = [
             {"name": item.get("name", ""), "confidence": normalize_confidence(item.get("confidence"))}
             for item in demo_items
         ]
+        model_metadata = {
+            "provider": None,
+            "model": None,
+            "latency_ms": int((time.time() - started) * 1000),
+            "usage": None,
+            "cost_estimate_usd": 0.0,
+            "cost_source": "zero_cost",
+        }
 
     agent_items = []
     for index, ingredient in enumerate(ingredients, start=1):
@@ -509,6 +625,14 @@ def vision_agent(image_path, api_key, session_id, demo_items=None):
         "session_id": session_id,
         "status": status,
         "confidence": overall_confidence,
+        "brain_type": "multimodal_model",
+        "provider": model_metadata.get("provider"),
+        "model": model_metadata.get("model"),
+        "tool": None,
+        "latency_ms": model_metadata.get("latency_ms"),
+        "usage": model_metadata.get("usage"),
+        "cost_estimate_usd": model_metadata.get("cost_estimate_usd"),
+        "cost_source": model_metadata.get("cost_source"),
         "data": {"items": agent_items},
         "error": None,
     }
@@ -522,10 +646,82 @@ def agent_summary_from_agents(session_id, agents):
                 "agent": agent.get("agent"),
                 "status": agent.get("status"),
                 "confidence": agent.get("confidence"),
+                "brain_type": agent.get("brain_type"),
+                "provider": agent.get("provider"),
+                "model": agent.get("model"),
+                "latency_ms": agent.get("latency_ms"),
+                "cost_estimate_usd": agent.get("cost_estimate_usd"),
+                "cost_source": agent.get("cost_source"),
             }
             for agent in agents
         ],
     }
+
+
+def run_metrics_from_agents(session_id, agents, total_latency_ms):
+    cost_values = [agent.get("cost_estimate_usd") for agent in agents]
+    partial = any(value is None for value in cost_values)
+    known_cost = sum(value for value in cost_values if value is not None)
+    return {
+        "session_id": session_id,
+        "agent_count": len(agents),
+        "total_latency_ms": total_latency_ms,
+        "total_cost_estimate_usd": round(known_cost, 8),
+        "cost_estimate_partial": partial,
+        "agents": [
+            {
+                "agent": agent.get("agent"),
+                "brain_type": agent.get("brain_type"),
+                "provider": agent.get("provider"),
+                "model": agent.get("model"),
+                "latency_ms": agent.get("latency_ms"),
+                "cost_estimate_usd": agent.get("cost_estimate_usd"),
+                "cost_source": agent.get("cost_source"),
+            }
+            for agent in agents
+        ],
+    }
+
+
+def token_value(usage, key):
+    if not isinstance(usage, dict):
+        return None
+    value = usage.get(key)
+    return int(value) if isinstance(value, int) else None
+
+
+def log_model_agent_runs(user_id, meal_id, result):
+    try:
+        db = get_db()
+        for agent in result.get("agents", []):
+            if agent.get("brain_type") != "multimodal_model" or not agent.get("provider"):
+                continue
+            usage = agent.get("usage")
+            db.execute(
+                """
+                INSERT INTO agent_runs (
+                    user_id, session_id, meal_id, agent_name, provider, model,
+                    tokens_in, tokens_out, total_tokens, cost_usd, latency_ms, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    user_id,
+                    result.get("session_id"),
+                    meal_id,
+                    agent.get("agent"),
+                    agent.get("provider"),
+                    agent.get("model"),
+                    token_value(usage, "prompt_tokens"),
+                    token_value(usage, "completion_tokens"),
+                    token_value(usage, "total_tokens"),
+                    agent.get("cost_estimate_usd"),
+                    agent.get("latency_ms"),
+                    datetime.now(timezone.utc).isoformat(),
+                ),
+            )
+        db.commit()
+    except Exception:
+        print("[Cost] agent_runs logging skipped")
 
 
 def ingredients_from_vision_agent(agent):
@@ -540,6 +736,7 @@ def ingredients_from_vision_agent(agent):
 
 
 def weight_agent(vision, session_id, gram_overrides=None):
+    started = time.time()
     gram_overrides = gram_overrides or {}
     items = []
     for item in vision.get("data", {}).get("items", []):
@@ -552,17 +749,18 @@ def weight_agent(vision, session_id, gram_overrides=None):
             "confidence": DEFAULT_ITEM_CONFIDENCE,
             "method": "heuristic_default",
         })
-    return {
+    return zero_cost_agent({
         "agent": "weight",
         "session_id": session_id,
         "status": "ok",
         "confidence": DEFAULT_ITEM_CONFIDENCE,
         "data": {"items": items},
         "error": None,
-    }
+    }, "heuristic", "heuristic_default", int((time.time() - started) * 1000))
 
 
 def rag_agent(vision, session_id, resolved_records=None):
+    started = time.time()
     items = []
     confidences = []
     safe_error = None
@@ -604,14 +802,14 @@ def rag_agent(vision, session_id, resolved_records=None):
 
     overall_confidence = min(confidences) if confidences else DEFAULT_ITEM_CONFIDENCE
     status = "ok" if all(item["matches"] for item in items) else "needs_confirmation"
-    return {
+    return zero_cost_agent({
         "agent": "rag",
         "session_id": session_id,
         "status": status,
         "confidence": overall_confidence,
         "data": {"items": items},
         "error": safe_error if status != "ok" else None,
-    }
+    }, "tool_retrieval", "USDA FoodData Central", int((time.time() - started) * 1000))
 
 
 def selected_rag_records(rag):
@@ -668,6 +866,7 @@ def recompute_item_nutrition(item):
 
 
 def nutrition_agent(vision, weight, rag, session_id):
+    started = time.time()
     weights = weight_records(weight)
     rag_records = selected_rag_records(rag)
     items = []
@@ -710,7 +909,7 @@ def nutrition_agent(vision, weight, rag, session_id):
     totals = nutrition_totals(items)
     overall_confidence = min(confidences) if confidences else DEFAULT_ITEM_CONFIDENCE
     status = "ok" if all(item.get("kcal") is not None for item in items) else "needs_confirmation"
-    return {
+    return zero_cost_agent({
         "agent": "nutrition",
         "session_id": session_id,
         "status": status,
@@ -721,10 +920,11 @@ def nutrition_agent(vision, weight, rag, session_id):
             "total_kcal": totals["calories"],
         },
         "error": None if status == "ok" else "missing_nutrition_data",
-    }
+    }, "deterministic_calculator", "macro_calculator", int((time.time() - started) * 1000))
 
 
 def advisor_agent(nutrition, session_id):
+    started = time.time()
     try:
         items = nutrition.get("data", {}).get("items", [])
         totals = nutrition.get("data", {}).get("totals", {})
@@ -774,7 +974,7 @@ def advisor_agent(nutrition, session_id):
         else:
             summary = "Meal estimate with some nutrition details unavailable."
 
-        return {
+        return zero_cost_agent({
             "agent": "advisor",
             "session_id": session_id,
             "status": "ok",
@@ -787,16 +987,16 @@ def advisor_agent(nutrition, session_id):
                 "disclaimer": "Informational only, not medical advice.",
             },
             "error": None,
-        }
+        }, "rule_based", "rule_based_advisor", int((time.time() - started) * 1000))
     except Exception:
-        return {
+        return zero_cost_agent({
             "agent": "advisor",
             "session_id": session_id,
             "status": "error",
             "confidence": 0.0,
             "data": {},
             "error": "advisor_unavailable",
-        }
+        }, "rule_based", "rule_based_advisor", int((time.time() - started) * 1000))
 
 
 def build_demo_items_from_vision(vision):
@@ -870,6 +1070,7 @@ def run_foodpal_orchestrator(image_path, mode, api_key=None, session_id=None):
     total_kcal = nutrition["data"]["total_kcal"]
     advisor = advisor_agent(nutrition, session_id)
     agents.extend([vision, weight, rag, nutrition, advisor])
+    total_latency_ms = int((time.time() - t0) * 1000)
     result = apply_agent_envelope({
         "analyzed_at": datetime.now(timezone.utc).isoformat(),
         "mode": mode,
@@ -877,11 +1078,12 @@ def run_foodpal_orchestrator(image_path, mode, api_key=None, session_id=None):
         "total_kcal": total_kcal,
         "totals": totals,
         "advisor": advisor.get("data", {}),
-        "latency_seconds": round(time.time() - t0, 2),
+        "latency_seconds": round(total_latency_ms / 1000, 2),
         "session_id": session_id,
         "agents": agents,
     })
     result["agent_summary"] = agent_summary_from_agents(session_id, result["agents"])
+    result["run_metrics"] = run_metrics_from_agents(session_id, result["agents"], total_latency_ms)
     return result
 
 
@@ -1006,9 +1208,10 @@ def analyze():
 
     try:
         if mode == "ai":
-            api_key = get_api_key()
+            provider = get_llm_provider()
+            api_key = get_openrouter_api_key() if provider == "openrouter" else get_api_key()
             if not api_key:
-                return jsonify({"error": "API key not configured. Try Demo mode."}), 503
+                return jsonify({"error": "Vision API key not configured. Try Demo mode."}), 503
             result = ai_analyze(filepath, api_key, session_id=session_id)
         elif mode == "demo":
             result = demo_analyze(filepath, session_id=session_id)
@@ -1017,19 +1220,20 @@ def analyze():
     except json.JSONDecodeError:
         return jsonify({"error": "AI returned unexpected data. Please try again."}), 500
     except Exception as e:
-        import traceback
-        traceback.print_exc()
-        return jsonify({"error": str(e)}), 500
+        print("[Analyze] safe failure")
+        message = str(e) if isinstance(e, ValueError) else "Analyze failed. Please try again."
+        return jsonify({"error": message}), 500
 
     result["image_url"] = f"/static/uploads/{filename}"
 
     db = get_db()
-    db.execute(
+    cursor = db.execute(
         "INSERT INTO analyses (user_id, image_url, mode, results_json, analyzed_at) VALUES (?, ?, ?, ?, ?)",
         (session["user_id"], result["image_url"], result["mode"],
          json.dumps(result["items"]), result["analyzed_at"]),
     )
     db.commit()
+    log_model_agent_runs(session["user_id"], cursor.lastrowid, result)
 
     return jsonify(result)
 
@@ -1134,6 +1338,44 @@ def recalculate():
     totals = nutrition_totals(updated)
     totals["calories"] = total_kcal
     return jsonify({"items": updated, "total_kcal": total_kcal, "totals": totals})
+
+
+@app.route("/costs")
+@login_required
+def costs():
+    db = get_db()
+    session_filter = request.args.get("session_id")
+    params = [session["user_id"]]
+    where = "WHERE user_id = ?"
+    if session_filter:
+        where += " AND session_id = ?"
+        params.append(session_filter)
+
+    rows = db.execute(
+        f"""
+        SELECT session_id, agent_name, provider, model, tokens_in, tokens_out,
+               total_tokens, cost_usd, latency_ms, created_at
+        FROM agent_runs
+        {where}
+        ORDER BY id DESC
+        LIMIT 100
+        """,
+        params,
+    ).fetchall()
+
+    result_rows = [dict(row) for row in rows]
+    cost_partial = any(row.get("cost_usd") is None for row in result_rows)
+    known_cost = sum(row.get("cost_usd") for row in result_rows if row.get("cost_usd") is not None)
+    totals = {
+        "sessions": len({row.get("session_id") for row in result_rows if row.get("session_id")}),
+        "model_calls": len(result_rows),
+        "tokens_in": sum(row.get("tokens_in") or 0 for row in result_rows),
+        "tokens_out": sum(row.get("tokens_out") or 0 for row in result_rows),
+        "total_tokens": sum(row.get("total_tokens") or 0 for row in result_rows),
+        "cost_usd": None if cost_partial else round(known_cost, 8),
+        "cost_partial": cost_partial,
+    }
+    return jsonify({"rows": result_rows, "totals": totals})
 
 
 @app.route("/history")
