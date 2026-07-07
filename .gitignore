@@ -7,3 +7,5 @@ static/uploads/*.webp
 results/
 *.pyc
 .env
+
+.venv/
